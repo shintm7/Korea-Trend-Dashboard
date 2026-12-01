@@ -125,7 +125,7 @@ class RobotsCache:
     def __init__(self, session: requests.Session, ua: str, timeout: float, unavailable_ttl: float = 60.0):
         self.session, self.ua, self.timeout = session, ua, timeout
         self.unavailable_ttl = unavailable_ttl
-        self._cache: dict[str, tuple[str, urllib.robotparser.RobotFileParser | None, float | None]] = {}
+        self._cache: dict[str, tuple[str, urllib.robotparser.RobotFileParser | None, float | None, str]] = {}
         self._cache_lock = threading.Lock()
         self._host_locks: dict[str, threading.Lock] = {}
         self._host_locks_guard = threading.Lock()
@@ -134,19 +134,27 @@ class RobotsCache:
         with self._host_locks_guard:
             return self._host_locks.setdefault(host, threading.Lock())
 
-    def _get_cached(self, host: str, now: float) -> tuple[str, urllib.robotparser.RobotFileParser | None] | None:
+    def _get_cached(self, host: str, now: float) -> tuple[str, urllib.robotparser.RobotFileParser | None, str] | None:
         with self._cache_lock:
             cached = self._cache.get(host)
             if cached is None:
                 return None
-            state, rp, expires_at = cached
+            state, rp, expires_at, reason = cached
             if expires_at is not None and now >= expires_at:
                 self._cache.pop(host, None)
                 return None
-            return state, rp
+            return state, rp, reason
 
-    def check(self, url: str) -> str:
-        """'allowed' | 'blocked' | 'unavailable'"""
+    @staticmethod
+    def _classify_exception(exc: requests.RequestException) -> str:
+        if isinstance(exc, requests.Timeout):
+            return "Timeout"
+        if isinstance(exc, requests.ConnectionError):
+            return "ConnectionError"
+        return "RequestException"
+
+    def check_with_reason(self, url: str) -> tuple[str, str]:
+        """('allowed' | 'blocked' | 'unavailable', reason)"""
         p = urllib.parse.urlsplit(url)
         host = f"{p.scheme}://{p.netloc}"
         now = time.time()
@@ -154,10 +162,10 @@ class RobotsCache:
         # 캐시 히트 — 만료되지 않은 캐시가 있으면 즉시 반환
         cached = self._get_cached(host, now)
         if cached is not None:
-            state, rp = cached
+            state, rp, reason = cached
             if state != "ok":
-                return state
-            return "allowed" if rp.can_fetch(self.ua, url) else "blocked"
+                return state, reason
+            return ("allowed" if rp.can_fetch(self.ua, url) else "blocked"), ""
 
         # 캐시 미스 — 호스트별 잠금으로 중복 요청 방지
         host_lock = self._get_host_lock(host)
@@ -166,17 +174,21 @@ class RobotsCache:
             now = time.time()
             cached = self._get_cached(host, now)
             if cached is not None:
-                state, rp = cached
+                state, rp, reason = cached
                 if state != "ok":
-                    return state
-                return "allowed" if rp.can_fetch(self.ua, url) else "blocked"
+                    return state, reason
+                return ("allowed" if rp.can_fetch(self.ua, url) else "blocked"), ""
 
-            state, rp, expires_at = self._load(host)
+            state, rp, expires_at, reason = self._load(host)
             with self._cache_lock:
-                self._cache[host] = (state, rp, expires_at)
+                self._cache[host] = (state, rp, expires_at, reason)
             if state != "ok":
-                return state
-            return "allowed" if rp.can_fetch(self.ua, url) else "blocked"
+                return state, reason
+            return ("allowed" if rp.can_fetch(self.ua, url) else "blocked"), ""
+
+    def check(self, url: str) -> str:
+        """'allowed' | 'blocked' | 'unavailable'"""
+        return self.check_with_reason(url)[0]
 
     @staticmethod
     def _parse_retry_after(val: str | None, default: float = 60.0, max_seconds: float = 86400.0) -> float:
@@ -203,15 +215,17 @@ class RobotsCache:
             pass
         return default
 
-    def _load(self, host: str) -> tuple[str, urllib.robotparser.RobotFileParser | None, float | None]:
+    def _load(self, host: str) -> tuple[str, urllib.robotparser.RobotFileParser | None, float | None, str]:
         """robots.txt를 가져온다. 일시 장애는 재시도 및 Retry-After/TTL 동안 캐시."""
         for attempt in range(2):
             try:
                 r = self.session.get(host + "/robots.txt", timeout=self.timeout)
-            except requests.RequestException:
+            except requests.RequestException as exc:
+                reason = self._classify_exception(exc)
                 if attempt == 0:
+                    time.sleep(1.0)
                     continue
-                return ("unavailable", None, time.time() + self.unavailable_ttl)
+                return ("unavailable", None, time.time() + self.unavailable_ttl, reason)
 
             # 429 Too Many Requests: Retry-After 헤더 확인 후 재시도 또는 만료 캐시
             if r.status_code == 429:
@@ -221,18 +235,19 @@ class RobotsCache:
                     if attempt == 0 and retry_after <= 2.0:
                         time.sleep(retry_after)
                         continue
-                    return ("unavailable", None, time.time() + retry_after)
+                    return ("unavailable", None, time.time() + retry_after, "HTTP 429")
                 else:
                     if attempt == 0:
                         time.sleep(1.0)
                         continue
-                    return ("unavailable", None, time.time() + self.unavailable_ttl)
+                    return ("unavailable", None, time.time() + self.unavailable_ttl, "HTTP 429")
 
-            # 5xx 서버 오류: 1회 재시도 후 기본 TTL 동안 일시 장애 캐시
+            # 5xx 서버 오류: 1회 재시도(1초 대기) 후 기본 TTL 동안 일시 장애 캐시
             if r.status_code >= 500:
                 if attempt == 0:
+                    time.sleep(1.0)
                     continue
-                return ("unavailable", None, time.time() + self.unavailable_ttl)
+                return ("unavailable", None, time.time() + self.unavailable_ttl, f"HTTP {r.status_code}")
 
             rp = urllib.robotparser.RobotFileParser()
             # 4xx 클라이언트 오류 (403, 404, 410 등): RFC 9309 §2.3.1.3에 따라 robots.txt 부재 및 제한 없음 간주
@@ -240,9 +255,9 @@ class RobotsCache:
                 rp.parse([])
             else:
                 rp.parse(r.text.splitlines())
-            return ("ok", rp, None)
+            return ("ok", rp, None, "")
 
-        return ("unavailable", None, time.time() + self.unavailable_ttl)
+        return ("unavailable", None, time.time() + self.unavailable_ttl, "")
 
 
 class HttpFetcher:
@@ -271,11 +286,12 @@ class HttpFetcher:
     def fetch(self, feed: Feed, now: float | None = None, use_conditional: bool = True) -> FetchResult:
         now = now or time.time()
         t0 = time.time()
-        verdict = self.robots.check(feed.url)
+        verdict, reason = self.robots.check_with_reason(feed.url)
         if verdict == "blocked":
             return FetchResult(feed.id, "robots_blocked", error="robots.txt가 이 주소를 막음", robots=verdict)
         if verdict == "unavailable":
-            return FetchResult(feed.id, "robots_unavailable", error="robots.txt를 확인하지 못함", robots=verdict)
+            err = f"robots.txt를 확인하지 못함 ({reason})" if reason else "robots.txt를 확인하지 못함"
+            return FetchResult(feed.id, "robots_unavailable", error=err, robots=verdict)
 
         headers = {}
         cond = self.http_state.get(feed.id, {}) if use_conditional else {}
