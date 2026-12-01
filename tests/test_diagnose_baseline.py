@@ -157,6 +157,10 @@ class DiagnoseBaselineTests(unittest.TestCase):
         report_text = (out_dir / "report.md").read_text(encoding="utf-8")
         self.assertIn("21/21", report_text)
         self.assertIn("급증후보", report_text)
+        self.assertIn("`2026-11-09`~`2026-11-22`", report_text)
+        self.assertIn("프로덕션 알고리즘의 성능·정확도 검증 결과가 아니다", report_text)
+        self.assertIn("`(날짜, 키워드)` 이벤트", report_text)
+        self.assertIn("연속 달력 21일이 아님", report_text)
 
 
 if __name__ == "__main__":

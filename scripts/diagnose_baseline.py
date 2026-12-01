@@ -416,9 +416,17 @@ def build_report(res: dict) -> str:
     reappeared_kws = [k for k in all_kw if k["reappeared"] == 1]
 
     exp_ev = res["exploratory_events"]
+    exp_unique_kw = len({e["keyword"] for e in exp_ev})
+    exp_med0 = sum(1 for e in exp_ev if e["prior_median"] == 0)
+    exp_med_gt0 = len(exp_ev) - exp_med0
     exp_single = sum(1 for e in exp_ev if e["outlets"] == 1)
     exp_later = sum(1 for e in exp_ev if e["later_ge2"])
+    exp_last_day_n = sum(1 for e in exp_ev if e["date"] == complete_days[-1])
+    exp_non_last_n = len(exp_ev) - exp_last_day_n
+    exp_non_last_later = sum(1 for e in exp_ev if e["date"] != complete_days[-1] and e["later_ge2"])
     exp_by_day = collections.Counter(e["date"] for e in exp_ev)
+    calendar_span = (dt.date.fromisoformat(complete_days[-1]) - dt.date.fromisoformat(complete_days[0])).days + 1
+    incomp_vol_days = [r["date"] for r in incomp_dq if "volume_low" in r.get("flags", "")]
 
     top_freq = sorted(all_kw, key=lambda x: (-x["total_articles"], -x["active_days"], x["keyword"]))[:15]
     top_multi_out = sorted(
@@ -432,15 +440,15 @@ def build_report(res: dict) -> str:
         "# 첫 21일 기준선 데이터 진단 보고서",
         "",
         f"- 진단 기준: `data/days.csv` (전체 기록 `{base['days_recorded']}`일 중 완전한 날 `{base['complete_days']}/{base['required']}`일)",
-        f"- 완전 기준선 기간: `{complete_days[0]}` ~ `{complete_days[-1]}` (21일)",
+        f"- 완전 기준선 기간: `{complete_days[0]}` ~ `{complete_days[-1]}` (달력 `{calendar_span}`일 중 불완전한 날을 제외한 `{len(complete_days)}`개 완전 수집일; 연속 달력 21일이 아님)",
         "- 실행 방식: 수집 파이프라인과 분리된 읽기 전용 진단 (`data/`·알고리즘·임계값 무변경)",
         f"- `keyword_summary.csv` 수록 기준: 누적 기사 수 `>= {res['min_total_articles']}`건 ({len(res['keyword_summary_rows']):,} / {total_unique:,}개 키워드; 본 보고서 통계는 전체 {total_unique:,}개 기준)",
         "",
         "## 1. 수집 데이터 신뢰성",
         "",
-        f"- **완전한 날 21일**: 평균 기사 수 `{statistics.mean(stories_comp):.1f}`건 (중앙값 `{statistics.median(stories_comp):.0f}`, 범위 `{min(stories_comp):,}~{max(stories_comp):,}`), 평균 수집률 `{statistics.mean(cov_comp):.3f}` (최소 `{min(cov_comp):.3f}`).",
+        f"- **완전한 날 {len(complete_days)}일**: 평균 기사 수 `{statistics.mean(stories_comp):.1f}`건 (중앙값 `{statistics.median(stories_comp):.0f}`, 범위 `{min(stories_comp):,}~{max(stories_comp):,}`), 평균 수집률 `{statistics.mean(cov_comp):.3f}` (최소 `{min(cov_comp):.3f}`).",
         f"- **요일 편차**: 완전한 평일({len(weekday_stories)}일) 평균 `{statistics.mean(weekday_stories):.1f}`건 vs 완전한 주말({len(weekend_stories)}일) 평균 `{statistics.mean(weekend_stories):.1f}`건.",
-        f"- **불완전한 날({len(incomp_dq)}일) 내역**:",
+        f"- **불완전한 날({len(incomp_dq)}일) 내역** (이 중 `volume_low` 주말 {len(incomp_vol_days)}일은 수집 장애가 아니라 직전 최대 7개 완전일 중앙값의 `0.5`배 미만 기사량 감소로 제외됨):",
     ]
     for r in incomp_dq:
         lines.append(f"  - `{r['date']}` ({r['weekday']}): 기사 `{r['stories']}`건, 수집률 `{r['coverage']}`, 플래그 `{r['flags']}`")
@@ -523,11 +531,12 @@ def build_report(res: dict) -> str:
         "",
         "## 5. 기존 급증 탐지 결과의 기초 검토",
         "",
-        "- **현재 구현 상태**: 프로덕션 급증 탐지 알고리즘은 `radar/`에 아직 구현되어 있지 않으며(`README.md`·`docs/PROJECT_PLAN.md` 확인), 본 진단에서도 알고리즘·임계값을 추가하거나 확정하지 않는다.",
-        "- **탐색용 읽기 전용 기준(미확정)**: 앞선 완전한 날이 7일 이상 쌓인 날짜(`2026-11-15`~`2026-11-29`, 14개 완전일)에서 일일 `articles >= 5`이고 직전 완전일 중앙값 대비 `>= 3배`(또는 중앙값 `0`)인 후보를 탐색했다.",
-        f"- **탐색 결과 요약**: 총 `{len(exp_ev):,}`건 후보 (일평균 `{len(exp_ev)/max(1, len(complete_days)-7):.1f}`건, 일별 범위 `{min(exp_by_day.values()) if exp_by_day else 0}~{max(exp_by_day.values()) if exp_by_day else 0}`건).",
+        "- **현재 구현 상태**: 프로덕션 급증 탐지 알고리즘은 `radar/`에 아직 구현되어 있지 않으며(`README.md`·`docs/PROJECT_PLAN.md` 확인), 본 진단에서도 알고리즘·임계값을 추가하거나 확정하지 않는다. 아래 수치는 **프로덕션 알고리즘의 성능·정확도 검증 결과가 아니다.**",
+        f"- **탐색용 읽기 전용 기준(미확정)**: 앞선 완전한 날이 7일 이상 쌓인 날짜(`{complete_days[7]}`~`{complete_days[-1]}`, `{max(0, len(complete_days)-7)}`개 완전일)에서, 해당 키워드의 앞선 모든 완전일(미등장일 `0` 포함) 기사 수 중앙값(`prior_median`) 대비 당일 `articles >= 5` AND (`prior_median == 0` OR `articles >= 3 × prior_median`)인 `(날짜, 키워드)` 이벤트를 탐색했다.",
+        f"- **탐색 결과 요약**: 총 `{len(exp_ev):,}`건 이벤트 (고유 키워드 `{exp_unique_kw:,}`개, 일평균 `{len(exp_ev)/max(1, len(complete_days)-7):.1f}`건, 일별 범위 `{min(exp_by_day.values()) if exp_by_day else 0}~{max(exp_by_day.values()) if exp_by_day else 0}`건).",
+        f"  - 조건별 구성: `prior_median == 0` 조건 `{exp_med0:,}`건 (`{(exp_med0/len(exp_ev)*100) if exp_ev else 0:.1f}%`), `prior_median > 0` & `>= 3배` 조건 `{exp_med_gt0:,}`건 (`{(exp_med_gt0/len(exp_ev)*100) if exp_ev else 0:.1f}%`).",
         f"  - 단일 매체(`outlets == 1`) 비중: `{exp_single}/{len(exp_ev)}` (`{(exp_single/len(exp_ev)*100) if exp_ev else 0:.1f}%`).",
-        f"  - 이후 완전일에서 기사 2건 이상 재확인 비율(지속 관심 vs 단발 급증 구분 참고): `{exp_later}/{len(exp_ev)}` (`{(exp_later/len(exp_ev)*100) if exp_ev else 0:.1f}%`).",
+        f"  - 이후 완전일에서 기사 2건 이상 재확인 비율(지속 관심 vs 단발 급증 구분 참고): `{exp_later}/{len(exp_ev)}` (`{(exp_later/len(exp_ev)*100) if exp_ev else 0:.1f}%`). 단, 마지막 완전일(`{complete_days[-1]}`) 이벤트 `{exp_last_day_n:,}`건은 후속 완전일이 없어 우측 절단(모두 미확인)되며, 이를 제외한 앞선 완전일 기준 재확인 비율은 `{exp_non_last_later}/{exp_non_last_n}` (`{(exp_non_last_later/exp_non_last_n*100) if exp_non_last_n else 0:.1f}%`)이다.",
         "",
         "### 탐색 급증 후보 상위 예시 (참고용, 미확정)",
         "",
@@ -545,7 +554,7 @@ def build_report(res: dict) -> str:
         "## 6. 데이터 한계 및 개선 권고 (실행 전 승인 필요)",
         "",
         "### 데이터 한계",
-        "1. 주말 기사량 감소로 토/일 일부 날짜(`2026-11-07`, `2026-11-14`, `2026-11-21`, `2026-11-22`, `2026-11-28`)가 `volume_low`로 제외되어, 평일 중심의 21일 기준선이 형성되었다.",
+        "1. **주말 제외 및 해석 편향**: 토요일·일요일 기사량 감소로 주말 날짜(" + (", ".join(f"`{d}`" for d in incomp_vol_days) if incomp_vol_days else "해당 없음") + ")가 수집 장애가 아님에도 `volume_low`로 제외되어 평일 중심의 21개 완전 수집일 기준선이 형성되었다. 이로 인해 주말 소비·여가·연예 이슈의 `active_days`와 `outlets`가 실제보다 과소 측정될 수 있으며, `span_days`는 달력일(최대 " + str(calendar_span) + "일), `active_days`·`reappeared`는 완전 수집일(21일) 기준이므로 두 축을 구분해 해석해야 한다.",
         "2. 전체 고유 키워드의 약 78%가 누적 1건 단발 키워드이며, 헤드라인 원문 미저장 설계상 단일 건 키워드의 문맥 검증에는 한계가 있다.",
         "3. `2026-10-30`~`2026-11-03` 초기 5일은 수집 안정화 전이라 기준선에서 제외되었고, 21일은 계절성·장기 수명 판단에는 부족한 초기 구간이다.",
         "",
