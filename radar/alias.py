@@ -1,7 +1,8 @@
 """키워드 별칭 자동 병합과 이력 관리.
 
 규칙 1 (space/case): 띄어쓰기·대소문자만 다른 표기는 하나로 합쳐 저장한다.
-        "두바이쫀득쿠키" = "두바이 쫀득 쿠키", "ai" = "AI".
+        "두바이쫀득쿠키" = "두바이 쫀득 쿠키", "openai" = "OpenAI".
+        단, 공백 제거 후 순수 ASCII 3자 이하 키워드는 대소문자를 보존한다.
         합칠 때 대표 표기는 canon.json 에 기록해 날짜가 바뀌어도 같게 유지한다.
 규칙 2 (initials): 3어절 키워드의 첫 글자를 이은 줄임말이 따로 자주 등장하면 별칭으로 본다.
         "두바이 쫀득 쿠키" -> "두쫀쿠". 원자료는 건드리지 않고 alias_map.json 에만 기록하며,
@@ -20,7 +21,10 @@ LOG_FIELDS = ["date", "rule", "alias", "canonical", "alias_articles", "canonical
 
 
 def kw_key(s: str) -> str:
-    return unicodedata.normalize("NFKC", s).casefold().replace(" ", "")
+    norm = unicodedata.normalize("NFKC", s).replace(" ", "")
+    if norm.isascii() and len(norm) <= 3:
+        return norm
+    return norm.casefold()
 
 
 def load_json(path: str | Path) -> dict:
@@ -49,6 +53,8 @@ def canonicalize(kw_lists: list[list[str]], registry: dict) -> tuple[dict, list[
     mapping, logs = {}, []
     for key, lst in by_key.items():
         canon = registry.get(key)
+        if canon is not None and kw_key(canon) != key:
+            canon = None
         if canon is None and len(lst) > 1:
             canon = sorted(lst, key=lambda x: (-x[1], -x[0].count(" "), x[0]))[0][0]
             registry[key] = canon
