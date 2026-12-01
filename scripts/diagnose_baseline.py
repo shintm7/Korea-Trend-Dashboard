@@ -84,7 +84,7 @@ def _read_merge_log(data_dir: Path) -> list[dict]:
 
 
 def validate_baseline(data_dir: Path, cfg: dict) -> tuple[list[dict], list[str], dict]:
-    """21일 완전 기준선 및 일별/health 파일 존재 여부를 검증한다."""
+    """첫 21일 완전 기준선 및 일별/health 파일 존재 여부를 검증한다."""
     days_csv = data_dir / "days.csv"
     if not days_csv.exists():
         raise FileNotFoundError(f"days.csv not found: {days_csv}")
@@ -94,14 +94,24 @@ def validate_baseline(data_dir: Path, cfg: dict) -> tuple[list[dict], list[str],
         raise RuntimeError(
             f"21일 기준선 미달: 완전한 날 {base['complete_days']}/{base['required']}일"
         )
-    complete_days = [r["date"] for r in day_rows if str(r.get("incomplete", "")) in ("0", "")]
+    required = int(base["required"])
+    all_complete_days = [r["date"] for r in day_rows if str(r.get("incomplete", "")) in ("0", "")]
+    complete_days = all_complete_days[:required]
+    cutoff = complete_days[-1]
+    scoped_day_rows = [r for r in day_rows if r["date"] <= cutoff]
     missing_daily = [d for d in complete_days if store.find_daily(data_dir, d) is None]
     missing_health = [d for d in complete_days if not (data_dir / "health" / f"{d}.csv").exists()]
     if missing_daily or missing_health:
         raise FileNotFoundError(
             f"완전한 날 파일 누락 — daily: {missing_daily}, health: {missing_health}"
         )
-    return day_rows, complete_days, base
+    scoped_base = {
+        **base,
+        "days_recorded": len(scoped_day_rows),
+        "complete_days": len(complete_days),
+        "last_day": cutoff,
+    }
+    return scoped_day_rows, complete_days, scoped_base
 
 
 def _load_feed_pubs(feeds_path: Path) -> dict[str, str]:
@@ -358,7 +368,7 @@ def analyze_baseline(
                     }
                 )
 
-    merge_log = _read_merge_log(data_dir)
+    merge_log = [m for m in _read_merge_log(data_dir) if m.get("date", "") <= complete_days[-1]]
     return {
         "base": base,
         "day_rows": day_rows,
@@ -384,7 +394,7 @@ def build_report(res: dict) -> str:
     complete_days = res["complete_days"]
     dq = res["daily_quality_rows"]
     comp_dq = [r for r in dq if r["date"] in set(complete_days)]
-    incomp_dq = [r for r in dq if r["date"] not in set(complete_days)]
+    incomp_dq = [r for r in dq if str(r.get("incomplete", "")) not in ("0", "")]
 
     stories_comp = [int(r["stories"]) for r in comp_dq]
     kw_comp = [int(r["keywords_stored"]) for r in comp_dq]
@@ -497,7 +507,7 @@ def build_report(res: dict) -> str:
         "## 3. 매체 편중과 매체 다양성",
         "",
         f"- **키워드-행 기준 매체 수 분포**: 1개 매체 `{out_b['1']:,}` (`{out_b['1']/row_total*100:.1f}%`), 2~3개 매체 `{out_b['2-3']:,}` (`{out_b['2-3']/row_total*100:.1f}%`), 4개 이상 `{out_b['4+']:,}` (`{out_b['4+']/row_total*100:.1f}%`).",
-        f"- **고유 키워드 기준**: 최대 1개 매체만 등장 `{kw_only_1_outlet:,}` (`{kw_only_1_outlet/total_unique*100:.1f}%`), 2개 이상 매체 등장 `{kw_multi_outlet:,}` (`{kw_multi_outlet/total_unique*100:.1f}%`), 5개 이상 매체 동시 등장 `{kw_ge5_outlets:,}`.",
+        f"- **고유 키워드 기준 (일별 최대 등장 매체 수 `max_daily_outlets` 기준, 전체 기간 누적 고유 매체 수 아님)**: 최대 1개 매체만 등장 `{kw_only_1_outlet:,}` (`{kw_only_1_outlet/total_unique*100:.1f}%`), 하루 2개 이상 매체 동시 등장 `{kw_multi_outlet:,}` (`{kw_multi_outlet/total_unique*100:.1f}%`), 하루 5개 이상 매체 동시 등장 `{kw_ge5_outlets:,}`.",
         f"- **단일 매체 집중 고빈도 사례(`outlets == 1` & 일일 `articles >= 8`)**: `{len(res['single_outlet_ge8_rows']):,}`건.",
         "",
         "### 다매체 공통 등장 상위 키워드",

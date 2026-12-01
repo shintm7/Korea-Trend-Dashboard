@@ -161,6 +161,55 @@ class DiagnoseBaselineTests(unittest.TestCase):
         self.assertIn("프로덕션 알고리즘의 성능·정확도 검증 결과가 아니다", report_text)
         self.assertIn("`(날짜, 키워드)` 이벤트", report_text)
         self.assertIn("연속 달력 21일이 아님", report_text)
+        self.assertIn("max_daily_outlets", report_text)
+
+    def test_fixes_analysis_to_first_21_complete_days_even_with_extra_days(self):
+        tmp = Path(tempfile.mkdtemp())
+        data_dir, cfg_path, feeds_path = _seed_baseline_dir(tmp, complete_count=24)
+        # 22번째 완전일 이후(인덱스 22~24)에만 등장하는 센티넬 키워드 추가
+        extra_day = "2026-11-23"
+        extra_rows = store.read_daily(data_dir, extra_day) + [
+            {"keyword": "이후날짜전용키워드", "n": 1, "articles": 12, "outlets": 2}
+        ]
+        store.write_daily(data_dir, extra_day, extra_rows, gz=True)
+
+        out_dir = tmp / "out_extra"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "scripts" / "diagnose_baseline.py"),
+                "--data-dir",
+                str(data_dir),
+                "--config",
+                str(cfg_path),
+                "--feeds",
+                str(feeds_path),
+                "--out-dir",
+                str(out_dir),
+                "--min-total-articles",
+                "1",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+        with open(out_dir / "daily_quality.csv", encoding="utf-8", newline="") as f:
+            dq_rows = list(csv.DictReader(f))
+        self.assertEqual(dq_rows[-1]["date"], "2026-11-22")
+        self.assertEqual(len(dq_rows), 22)
+        self.assertEqual(sum(1 for r in dq_rows if r["incomplete"] == "0"), 21)
+
+        with open(out_dir / "keyword_summary.csv", encoding="utf-8", newline="") as f:
+            kw_map = {r["keyword"]: r for r in csv.DictReader(f)}
+        self.assertNotIn("이후날짜전용키워드", kw_map)
+        self.assertEqual(kw_map["공통키워드"]["active_days"], "21")
+
+        report_text = (out_dir / "report.md").read_text(encoding="utf-8")
+        self.assertIn("2026-11-02` ~ `2026-11-22`", report_text)
+        self.assertNotIn("이후날짜전용키워드", report_text)
+        self.assertNotIn("2026-11-23", report_text)
 
 
 if __name__ == "__main__":
