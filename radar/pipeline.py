@@ -32,9 +32,6 @@ def run_once(cfg: dict, feeds: list[Feed], fetcher, state: dict, now: float, rul
         st["reset"] = True
     # 실행 시각을 기록해 날마다 가장 긴 수집 공백을 계산한다 (확정은 이틀 뒤라 5일치를 보관)
     state["meta"].setdefault("run_ts_start", now)      # 공백 기록을 시작한 시각 (그 전의 날은 공백을 알 수 없다)
-    run_ts = [t for t in state["meta"].get("run_ts", []) if now - t <= 5 * 86400]
-    run_ts.append(now)
-    state["meta"]["run_ts"] = run_ts
 
     enabled = [f for f in feeds if f.enabled]
     feed_by_id = {f.id: f for f in enabled}
@@ -133,6 +130,10 @@ def run_once(cfg: dict, feeds: list[Feed], fetcher, state: dict, now: float, rul
     st["ok_sum"] += ok_fresh
     st["stale_runs"] += stale_n
     state["meta"]["last_run"] = now
+    run_ts = [t for t in state["meta"].get("run_ts", []) if now - t <= 5 * 86400]
+    if ok_fresh > 0:
+        run_ts.append(now)
+    state["meta"]["run_ts"] = run_ts
 
     summary = {
         "day": today, "feeds_enabled": len(enabled), "feeds_expected": expected, "feeds_ok": ok_fresh,
