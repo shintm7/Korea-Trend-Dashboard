@@ -16,14 +16,95 @@ CFG = load_settings()
 class AliasTests(unittest.TestCase):
     def test_space_and_case_merge_with_stable_registry(self):
         reg = {}
-        kw = [["두바이쫀득쿠키"], ["두바이 쫀득 쿠키"], ["두바이 쫀득 쿠키"], ["ai"], ["AI"], ["AI"]]
+        kw = [["두바이쫀득쿠키"], ["두바이 쫀득 쿠키"], ["두바이 쫀득 쿠키"], ["openai"], ["OpenAI"], ["OpenAI"]]
         mapping, logs = alias.canonicalize(kw, reg)
         self.assertEqual(mapping["두바이쫀득쿠키"], "두바이 쫀득 쿠키")
-        self.assertEqual(mapping["ai"], "AI")
+        self.assertEqual(mapping["openai"], "OpenAI")
         self.assertEqual({l["rule"] for l in logs}, {"space", "case"})
         # 다음 날 변이형 표기만 나와도 같은 대표 표기를 쓴다
         mapping2, _ = alias.canonicalize([["두바이쫀득쿠키"], ["두바이쫀득쿠키"]], reg)
         self.assertEqual(mapping2["두바이쫀득쿠키"], "두바이 쫀득 쿠키")
+
+    def test_short_ascii_case_preserved_on_same_day(self):
+        reg = {}
+        kw = [
+            ["Sh"], ["SH"],
+            ["M2"], ["m2"],
+            ["txt"], ["TXT"],
+            ["kg"], ["KG"],
+            ["aT"], ["AT"],
+        ]
+        mapping, logs = alias.canonicalize(kw, reg)
+        self.assertEqual(mapping, {})
+        self.assertEqual(logs, [])
+        self.assertEqual(reg, {})
+
+    def test_short_ascii_previously_merged_pairs_also_separate(self):
+        reg = {}
+        kw = [
+            ["ai"], ["AI"],
+            ["kt"], ["KT"],
+            ["vs"], ["VS"],
+            ["rgb"], ["RGB"],
+        ]
+        mapping, logs = alias.canonicalize(kw, reg)
+        self.assertEqual(mapping, {})
+        self.assertEqual(logs, [])
+        self.assertEqual(reg, {})
+
+    def test_existing_canon_json_short_ascii_entries_do_not_mismerge(self):
+        reg = {
+            "sh": "Sh",
+            "m2": "M2",
+            "txt": "txt",
+            "kg": "KG",
+            "at": "AT",
+            "ai": "AI",
+            "kt": "KT",
+            "vs": "VS",
+            "rgb": "RGB",
+        }
+        reg_before = dict(reg)
+        kw = [
+            ["Sh"], ["SH"],
+            ["M2"], ["m2"],
+            ["txt"], ["TXT"],
+            ["kg"], ["KG"],
+            ["aT"], ["AT"],
+            ["ai"], ["AI"],
+            ["kt"], ["KT"],
+            ["vs"], ["VS"],
+            ["rgb"], ["RGB"],
+        ]
+        mapping, logs = alias.canonicalize(kw, reg)
+        self.assertEqual(mapping, {})
+        self.assertEqual(logs, [])
+        self.assertEqual(reg, reg_before)
+
+    def test_long_ascii_and_korean_normalization_unchanged(self):
+        # 4자 이상 영문은 대소문자 통합 유지
+        self.assertEqual(alias.kw_key("OpenAI"), "openai")
+        self.assertEqual(alias.kw_key("openai"), "openai")
+        # 3자 이하 순수 ASCII 및 NFKC 정규화 후 3자 이하 ASCII는 대소문자 보존
+        self.assertEqual(alias.kw_key("Sh"), "Sh")
+        self.assertEqual(alias.kw_key("SH"), "SH")
+        self.assertEqual(alias.kw_key("ＡＩ"), "AI")
+        self.assertEqual(alias.kw_key("ａｉ"), "ai")
+        # 한글/혼합 표기는 기존 정규화 유지
+        self.assertEqual(alias.kw_key("AI모델"), "ai모델")
+        self.assertEqual(alias.kw_key("ai모델"), "ai모델")
+
+        reg = {}
+        kw = [
+            ["OpenAI"], ["openai"], ["OpenAI"],
+            ["두바이쫀득쿠키"], ["두바이 쫀득 쿠키"], ["두바이 쫀득 쿠키"],
+            ["AI모델"], ["ai모델"], ["AI모델"],
+        ]
+        mapping, logs = alias.canonicalize(kw, reg)
+        self.assertEqual(mapping["openai"], "OpenAI")
+        self.assertEqual(mapping["두바이쫀득쿠키"], "두바이 쫀득 쿠키")
+        self.assertEqual(mapping["ai모델"], "AI모델")
+        self.assertEqual({l["rule"] for l in logs}, {"space", "case"})
 
     def test_no_merge_for_single_form(self):
         mapping, logs = alias.canonicalize([["편의점"], ["편의점"]], {})
