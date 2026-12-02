@@ -179,7 +179,6 @@ def aggregate_weekly(
                 if cur is None:
                     b["kw_agg"][kw] = {
                         "keyword": kw,
-                        "n": r["n"],
                         "articles_sum": r["articles"],
                         "max_daily_outlets": r["outlets"],
                         "active_days_in_week": 1,
@@ -208,7 +207,6 @@ def aggregate_weekly(
                 kws.append(
                     {
                         "keyword": item["keyword"],
-                        "n": item["n"],
                         "articles_sum": item["articles_sum"],
                         "articles_avg_per_complete_day": round(item["articles_sum"] / c_days, 2),
                         "max_daily_outlets": item["max_daily_outlets"],
@@ -281,10 +279,11 @@ def find_surge_candidates(
     complete_days = series["complete_days"]
 
     if target_day not in series["complete_set"]:
+        prior_complete = [d for d in complete_days if d < target_day]
         return {
             "ready": False,
             "target_incomplete": True,
-            "baseline_days": [],
+            "baseline_days": prior_complete[-need:],
             "surge_candidates": [],
             "emerging_candidates": [],
         }

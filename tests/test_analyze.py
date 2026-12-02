@@ -222,12 +222,32 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(res_20["surge_candidates"], [])
         self.assertEqual(res_20["emerging_candidates"], [])
 
-        # 불완전일(2026-11-24) -> target_incomplete=True, 급증 판정 거부
+        # 불완전일(2026-11-24) -> target_incomplete=True, 급증 판정 거부 + 직전 완전일 기준선(20일) 보존
         res_inc = analyze.analyze_day(self.data, cfg=CFG, target_day="2026-11-24")
         self.assertFalse(res_inc["ready"])
         self.assertTrue(res_inc["reliability"]["target_incomplete"])
         self.assertEqual(res_inc["reliability"]["target_flags"], ["volume_low"])
         self.assertEqual(res_inc["new_keywords"]["status"], "target_not_complete")
+        self.assertEqual(res_inc["surge_candidates"], [])
+        self.assertEqual(res_inc["emerging_candidates"], [])
+        self.assertEqual(res_inc["reliability"]["baseline_complete_days"], 20)
+        self.assertEqual(res_inc["reliability"]["baseline_start"], "2026-11-01")
+        self.assertEqual(res_inc["reliability"]["baseline_end"], "2026-11-23")
+
+    def test_incomplete_target_day_after_22_complete_days_caps_baseline_at_21(self):
+        specs = self._make_22_complete_plus_incomplete()
+        # 22개 완전 수집일 이후 불완전일(2026-11-27) 추가
+        specs.append(("2026-11-27", 1, "volume_low", 10, [{"keyword": "주말", "n": 1, "articles": 10, "outlets": 2}]))
+        _build_synthetic_dataset(self.data, specs)
+
+        res = analyze.analyze_day(self.data, cfg=CFG, target_day="2026-11-27")
+        self.assertFalse(res["ready"])
+        self.assertTrue(res["reliability"]["target_incomplete"])
+        self.assertEqual(res["surge_candidates"], [])
+        self.assertEqual(res["emerging_candidates"], [])
+        self.assertEqual(res["reliability"]["baseline_complete_days"], 21)
+        self.assertEqual(res["reliability"]["baseline_start"], "2026-11-02")
+        self.assertEqual(res["reliability"]["baseline_end"], "2026-11-26")
 
     def test_weekly_aggregation_statuses(self):
         # 2026-W45 (2026-11-02 Mon .. 2026-11-08 Sun): 2일만 완전 => low_complete_days
@@ -258,9 +278,15 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(by_week["2026-W46"]["week_status"], "normal")
         self.assertEqual(by_week["2026-W46"]["complete_days"], 5)
         self.assertEqual(by_week["2026-W46"]["incomplete_days"], 2)
-        self.assertEqual(by_week["2026-W46"]["top_keywords"][0]["keyword"], "겨울")
-        self.assertEqual(by_week["2026-W46"]["top_keywords"][0]["articles_sum"], 15)
-        self.assertEqual(by_week["2026-W46"]["top_keywords"][0]["max_daily_outlets"], 4)
+        w46_kw = by_week["2026-W46"]["top_keywords"][0]
+        self.assertEqual(w46_kw["keyword"], "겨울")
+        self.assertEqual(w46_kw["articles_sum"], 15)
+        self.assertEqual(w46_kw["max_daily_outlets"], 4)
+        self.assertNotIn("n", w46_kw)
+        self.assertEqual(
+            set(w46_kw.keys()),
+            {"keyword", "articles_sum", "articles_avg_per_complete_day", "max_daily_outlets", "active_days_in_week"},
+        )
 
         self.assertEqual(by_week["2026-W47"]["week_status"], "in_progress")
 
