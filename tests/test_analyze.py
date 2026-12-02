@@ -1,10 +1,12 @@
 import ast
 import contextlib
+import copy
 import datetime as dt
 import hashlib
 import inspect
 import io
 import json
+import random
 import shutil
 import sys
 import tempfile
@@ -469,6 +471,234 @@ class AnalyzeTests(unittest.TestCase):
             after = tree_hash(real_data)
             self.assertEqual(before, after)
             self.assertIsNotNone(res["target_day"])
+
+
+def _make_cand(keyword: str, articles: int, outlets: int, *, n: int | None = None) -> dict:
+    return {
+        "keyword": keyword,
+        "n": n if n is not None else len(keyword.split()) or 1,
+        "articles": articles,
+        "outlets": outlets,
+        "baseline_median": 0.0,
+        "baseline_mean": 0.0,
+        "baseline_active_days": 0,
+        "abs_increase": float(articles),
+        "ratio": None,
+        "recent_3d": [
+            {"date": "2026-11-27", "articles": 0, "outlets": 0},
+            {"date": "2026-11-29", "articles": 0, "outlets": 0},
+            {"date": "2026-11-30", "articles": articles, "outlets": outlets},
+        ],
+    }
+
+
+class TestEmergingTokenGrouping(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="test_emerging_group_"))
+        self.data = self.tmp / "data"
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _assert_partition_and_stats_preserved(self, candidates: list[dict], groups: list[dict]) -> None:
+        self.assertEqual(sum(g["member_count"] for g in groups), len(candidates))
+        forbidden_sum_keys = {"total_articles", "articles_sum", "group_articles", "sum_articles", "estimated_articles"}
+        flattened = []
+        for g in groups:
+            self.assertEqual(
+                set(g.keys()),
+                {"representative_keyword", "representative", "member_count", "members"},
+            )
+            self.assertFalse(forbidden_sum_keys & set(g.keys()))
+            self.assertEqual(g["member_count"], len(g["members"]))
+            self.assertEqual(g["representative_keyword"], g["representative"]["keyword"])
+            self.assertEqual(g["representative"], g["members"][0])
+            flattened.extend(g["members"])
+
+        key_fn = lambda c: (-int(c["articles"]), -int(c["outlets"]), str(c["keyword"]))
+        self.assertEqual(sorted(flattened, key=key_fn), sorted(candidates, key=key_fn))
+
+    def test_exact_token_containment_and_multi_token(self):
+        cands = [
+            _make_cand("증안펀드", 81, 13),
+            _make_cand("증안펀드 가동", 12, 6),
+            _make_cand("증안펀드 규모", 8, 5),
+            _make_cand("국빈", 34, 11),
+            _make_cand("국빈 방문", 20, 11),
+        ]
+        groups = analyze.group_emerging_candidates(cands)
+        self._assert_partition_and_stats_preserved(cands, groups)
+        self.assertEqual([g["representative_keyword"] for g in groups], ["증안펀드", "국빈"])
+        self.assertEqual([m["keyword"] for m in groups[0]["members"]], ["증안펀드", "증안펀드 가동", "증안펀드 규모"])
+        self.assertEqual([m["keyword"] for m in groups[1]["members"]], ["국빈", "국빈 방문"])
+
+    def test_substring_only_not_merged(self):
+        cands = [
+            _make_cand("트리플", 16, 9),
+            _make_cand("트리", 7, 4),
+            _make_cand("양키스", 10, 8),
+            _make_cand("키스", 6, 3),
+            _make_cand("소형카메라", 12, 9),
+            _make_cand("소형 카메라", 5, 4),
+        ]
+        groups = analyze.group_emerging_candidates(cands)
+        self._assert_partition_and_stats_preserved(cands, groups)
+        self.assertEqual(len(groups), 6)
+        self.assertTrue(all(g["member_count"] == 1 for g in groups))
+
+    def test_different_token_order_merged(self):
+        cands = [
+            _make_cand("한덕수 헌법재판관 임명", 8, 7),
+            _make_cand("헌법재판관 임명 한덕수", 9, 8),
+        ]
+        groups = analyze.group_emerging_candidates(cands)
+        self._assert_partition_and_stats_preserved(cands, groups)
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0]["representative_keyword"], "헌법재판관 임명 한덕수")
+        self.assertEqual(groups[0]["member_count"], 2)
+
+    def test_chained_containment_single_group(self):
+        cands = [
+            _make_cand("중국 국빈 방문", 5, 4),
+            _make_cand("중국 국빈", 6, 5),
+            _make_cand("국빈", 34, 11),
+        ]
+        groups = analyze.group_emerging_candidates(cands)
+        self._assert_partition_and_stats_preserved(cands, groups)
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0]["representative_keyword"], "국빈")
+        self.assertEqual([m["keyword"] for m in groups[0]["members"]], ["국빈", "중국 국빈", "중국 국빈 방문"])
+
+    def test_bridge_candidate_attaches_only_to_highest_priority_group(self):
+        cands = [
+            _make_cand("혼인", 10, 8),
+            _make_cand("출생신고서", 10, 8),
+            _make_cand("출생신고서 혼인", 8, 7),
+        ]
+        groups = analyze.group_emerging_candidates(cands)
+        self._assert_partition_and_stats_preserved(cands, groups)
+        self.assertEqual(len(groups), 2)
+        self.assertEqual(groups[0]["representative_keyword"], "출생신고서")
+        self.assertEqual([m["keyword"] for m in groups[0]["members"]], ["출생신고서", "출생신고서 혼인"])
+        self.assertEqual(groups[1]["representative_keyword"], "혼인")
+        self.assertEqual([m["keyword"] for m in groups[1]["members"]], ["혼인"])
+
+    def test_standalone_and_empty_token_keyword(self):
+        cands = [
+            _make_cand("카드포인트", 11, 7),
+            _make_cand("   ", 6, 3),
+            _make_cand("월요일", 19, 3),
+        ]
+        groups = analyze.group_emerging_candidates(cands)
+        self._assert_partition_and_stats_preserved(cands, groups)
+        self.assertEqual(len(groups), 3)
+        self.assertTrue(all(g["member_count"] == 1 for g in groups))
+
+    def test_representative_tie_breakers(self):
+        # 1) outlets 내림차순
+        g1 = analyze.group_emerging_candidates([_make_cand("테스트", 10, 5), _make_cand("테스트 케이스", 10, 8)])
+        self.assertEqual(g1[0]["representative_keyword"], "테스트 케이스")
+        # 2) articles·outlets 동률 시 keyword 사전순 오름차순
+        g2 = analyze.group_emerging_candidates([_make_cand("가 나", 10, 8), _make_cand("가", 10, 8)])
+        self.assertEqual(g2[0]["representative_keyword"], "가")
+
+    def test_input_order_invariance_and_immutability(self):
+        base = [
+            _make_cand("국빈", 34, 11),
+            _make_cand("국빈 방문", 20, 11),
+            _make_cand("중국 국빈 방문", 6, 5),
+            _make_cand("헌법재판관", 22, 11),
+            _make_cand("헌법재판관 임명", 21, 10),
+            _make_cand("카드포인트", 11, 7),
+        ]
+        expected = analyze.group_emerging_candidates(base)
+
+        rng = random.Random(42)
+        for perm in (list(reversed(base)), *(rng.sample(base, len(base)) for _ in range(4))):
+            snapshot = copy.deepcopy(perm)
+            actual = analyze.group_emerging_candidates(perm)
+            self.assertEqual(actual, expected)
+            self.assertEqual(perm, snapshot)
+
+        # 반환 객체 수정이 원본 입력에 영향 주지 않음
+        expected[0]["representative"]["articles"] = 9999
+        self.assertEqual(base[0]["articles"], 34)
+
+    def test_empty_input_and_duplicate_keywords_preserved(self):
+        self.assertEqual(analyze.group_emerging_candidates([]), [])
+        dups = [_make_cand("국빈", 34, 11), _make_cand("국빈", 34, 11), _make_cand("국빈 방문", 20, 11)]
+        groups = analyze.group_emerging_candidates(dups)
+        self._assert_partition_and_stats_preserved(dups, groups)
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0]["member_count"], 3)
+
+    def test_analyze_day_opt_in_compatibility_and_limit_after_grouping(self):
+        base = dt.date(2026, 11, 1)
+        specs = []
+        for off in range(22):
+            d = (base + dt.timedelta(days=off)).isoformat()
+            if off < 21:
+                rows = [{"keyword": "기존급증", "n": 1, "articles": 2, "outlets": 2}]
+            else:
+                rows = [
+                    {"keyword": "기존급증", "n": 1, "articles": 20, "outlets": 6},
+                    {"keyword": "국빈", "n": 1, "articles": 30, "outlets": 10},
+                    {"keyword": "헌법재판관", "n": 1, "articles": 25, "outlets": 9},
+                    {"keyword": "카드포인트", "n": 1, "articles": 15, "outlets": 7},
+                    {"keyword": "국빈 방문", "n": 2, "articles": 6, "outlets": 4},
+                    {"keyword": "중국 국빈 방문", "n": 3, "articles": 5, "outlets": 3},
+                ]
+            specs.append((d, 0, "", 100, rows))
+        _build_synthetic_dataset(self.data, specs)
+
+        cfg_path = self.tmp / "settings.yaml"
+        cfg_path.write_text(
+            "\n".join(f"{k}: {json.dumps(v)}" for k, v in CFG.items()) + "\n",
+            encoding="utf-8",
+        )
+
+        # 기본 호출은 emerging_groups 키를 포함하지 않으며 limit=3 적용
+        res_default = analyze.analyze_day(self.data, cfg=CFG, limit=3)
+        self.assertNotIn("emerging_groups", res_default)
+        self.assertEqual([c["keyword"] for c in res_default["emerging_candidates"]], ["국빈", "헌법재판관", "카드포인트"])
+
+        # group_emerging=True + limit=3: 전체 5개 신규 후보를 먼저 그룹핑한 뒤 상위 3개 그룹 반환
+        # limit 밖(4, 5위)에 있던 '국빈 방문', '중국 국빈 방문'이 '국빈' 그룹에 보존되어야 함
+        res_grouped = analyze.analyze_day(self.data, cfg=CFG, limit=3, group_emerging=True)
+        self.assertEqual(res_grouped["surge_candidates"], res_default["surge_candidates"])
+        self.assertEqual(res_grouped["emerging_candidates"], res_default["emerging_candidates"])
+        self.assertEqual(res_grouped["params"], res_default["params"])
+        self.assertIn("emerging_groups", res_grouped)
+        groups = res_grouped["emerging_groups"]
+        self.assertEqual([g["representative_keyword"] for g in groups], ["국빈", "헌법재판관", "카드포인트"])
+        self.assertEqual([m["keyword"] for m in groups[0]["members"]], ["국빈", "국빈 방문", "중국 국빈 방문"])
+
+        # CLI 기본 실행 호환성 + --group-emerging 텍스트/JSON 확인
+        buf_cli_def = io.StringIO()
+        with contextlib.redirect_stdout(buf_cli_def):
+            rc_def = analyze_cli.main(["--data-dir", str(self.data), "--config", str(cfg_path), "--limit", "3", "--json"])
+        self.assertEqual(rc_def, 0)
+        self.assertNotIn("emerging_groups", json.loads(buf_cli_def.getvalue()))
+
+        buf_cli_grp_json = io.StringIO()
+        with contextlib.redirect_stdout(buf_cli_grp_json):
+            rc_gj = analyze_cli.main(
+                ["--data-dir", str(self.data), "--config", str(cfg_path), "--limit", "3", "--group-emerging", "--json"]
+            )
+        self.assertEqual(rc_gj, 0)
+        gj_payload = json.loads(buf_cli_grp_json.getvalue())
+        self.assertEqual(len(gj_payload["emerging_groups"]), 3)
+        self.assertEqual(len(gj_payload["emerging_groups"][0]["members"]), 3)
+
+        buf_cli_grp_txt = io.StringIO()
+        with contextlib.redirect_stdout(buf_cli_grp_txt):
+            rc_gt = analyze_cli.main(
+                ["--data-dir", str(self.data), "--config", str(cfg_path), "--limit", "3", "--group-emerging"]
+            )
+        self.assertEqual(rc_gt, 0)
+        txt = buf_cli_grp_txt.getvalue()
+        self.assertIn("[신규 출현형 후보 그룹 (토큰 포함, 통계 미합산)] count=3", txt)
+        self.assertIn("국빈 방문 | articles=6 outlets=4", txt)
 
 
 if __name__ == "__main__":
