@@ -37,7 +37,25 @@ def analysis_notes(
             f"min_articles={min_articles}, min_outlets={min_outlets} 는 초기 탐색용 기본값이며 "
             "공식 트렌드 판정 기준이 아닙니다. alias_map 적용 시 outlets 는 최댓값(하한)입니다."
         ),
+        "first_seen_complete_only": (
+            "new_keywords 의 최초 등장일(first_seen)은 완전 수집일만 기준으로 산출하므로, "
+            "불완전일(예: 주말 volume_low)에 처음 등장한 키워드는 다음 완전 수집일에 신규로 보고될 수 있습니다."
+        ),
     }
+
+
+def _validate_day(day: str) -> str:
+    if not isinstance(day, str) or len(day) != 10:
+        raise ValueError(f"Invalid date format (expected YYYY-MM-DD): {day!r}")
+    try:
+        dt.date.fromisoformat(day)
+    except ValueError as exc:
+        raise ValueError(f"Invalid date format (expected YYYY-MM-DD): {day!r}") from exc
+    return day
+
+
+def _sort_rows(rows: list[dict]) -> list[dict]:
+    return sorted((dict(r) for r in rows), key=lambda r: (-r["articles"], -r["outlets"], r["keyword"]))
 
 
 def _is_complete(row: dict) -> bool:
@@ -72,7 +90,7 @@ def load_complete_series(
 
     for day in complete_days:
         raw_rows = store.read_daily(data_dir, day, min_articles=1)
-        rows = alias.apply_alias_map(raw_rows, alias_map) if apply_aliases else [dict(r) for r in raw_rows]
+        rows = alias.apply_alias_map(raw_rows, alias_map) if apply_aliases else _sort_rows(raw_rows)
         daily_raw_rows[day] = raw_rows
         daily_rows[day] = rows
         for r in rows:
@@ -104,12 +122,13 @@ def _read_day_rows_readonly(series: dict, day: str) -> tuple[list[dict], list[di
     if series["apply_aliases"]:
         rows = alias.apply_alias_map(raw_rows, series["alias_map"])
     else:
-        rows = [dict(r) for r in raw_rows]
+        rows = _sort_rows(raw_rows)
     return raw_rows, rows
 
 
 def build_daily_summary(series: dict, target_day: str, top_n: int = DEFAULT_TOP_N) -> dict:
     """대상일의 days.csv 메타와 일별 키워드 집계 요약을 만든다."""
+    _validate_day(target_day)
     day_meta = series["day_by_date"].get(target_day, {})
     raw_rows, rows = _read_day_rows_readonly(series, target_day)
     raw_articles_sum = sum(r["articles"] for r in raw_rows)
@@ -238,6 +257,7 @@ def find_new_keywords(
     limit: int = DEFAULT_LIMIT,
 ) -> dict:
     """대상일에 최초 등장하고 다매체 조건을 만족하는 키워드를 찾는다."""
+    _validate_day(target_day)
     complete_days = series["complete_days"]
     if not complete_days or target_day not in series["complete_set"]:
         return {"status": "target_not_complete", "items": []}
@@ -274,6 +294,7 @@ def find_surge_candidates(
     limit: int = DEFAULT_LIMIT,
 ) -> dict:
     """21일 완전 수집일 기준선을 바탕으로 일반 급증 후보와 신규 출현형 후보를 분리 탐색한다."""
+    _validate_day(target_day)
     cfg = cfg or series["cfg"]
     need = int(cfg["baseline_days_required"])
     complete_days = series["complete_days"]
@@ -327,6 +348,8 @@ def find_surge_candidates(
         ]
 
         if med > 0:
+            if arts <= med:
+                continue
             ratio = round(arts / med, 2)
             if min_ratio is not None and ratio < min_ratio:
                 continue
@@ -421,6 +444,8 @@ def analyze_day(
 ) -> dict:
     """일별·주별 집계, 신규 키워드, 급증 후보, 데이터 신뢰도를 읽기 전용으로 통합 반환한다."""
     cfg = cfg or load_settings()
+    if target_day is not None:
+        _validate_day(target_day)
     series = load_complete_series(data_dir, cfg=cfg, apply_aliases=apply_aliases)
     if target_day is None:
         target_day = series["complete_days"][-1] if series["complete_days"] else series["latest_recorded_day"]

@@ -93,15 +93,16 @@ def format_text(res: dict) -> str:
     for c in res["surge_candidates"][:15]:
         lines.append(
             f"  - {c['keyword']} | articles={c['articles']} outlets={c['outlets']} "
-            f"med={c['baseline_median']} ratio={c['ratio']}x (+{c['abs_increase']}) "
+            f"med={c['baseline_median']} ratio={c['ratio']}x ({c['abs_increase']:+}) "
             f"recent_3d=[{_fmt_recent(c['recent_3d'])}]"
         )
 
+    base_days_req = res["params"]["baseline_days_required"]
     lines.append(f"\n[신규 출현형 후보 (baseline_median == 0)] count={len(res['emerging_candidates'])}")
     for c in res["emerging_candidates"][:15]:
         lines.append(
             f"  - {c['keyword']} | articles={c['articles']} outlets={c['outlets']} "
-            f"active={c['baseline_active_days']}/21 mean={c['baseline_mean']} "
+            f"active={c['baseline_active_days']}/{base_days_req} mean={c['baseline_mean']} "
             f"recent_3d=[{_fmt_recent(c['recent_3d'])}]"
         )
 
@@ -119,7 +120,8 @@ def format_text(res: dict) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
     data_dir = Path(args.data_dir)
     if not data_dir.is_absolute():
         data_dir = ROOT / data_dir
@@ -128,19 +130,22 @@ def main(argv: list[str] | None = None) -> int:
         cfg_path = ROOT / cfg_path
 
     cfg = load_settings(cfg_path)
-    res = analyze.analyze_day(
-        data_dir,
-        cfg=cfg,
-        target_day=args.day,
-        apply_aliases=not args.no_aliases,
-        min_articles=args.min_articles,
-        new_min_articles=args.new_min_articles,
-        min_outlets=args.min_outlets,
-        min_ratio=args.min_ratio,
-        min_abs_increase=args.min_abs_increase,
-        limit=args.limit,
-        iso_week_min_complete=args.iso_week_min_complete,
-    )
+    try:
+        res = analyze.analyze_day(
+            data_dir,
+            cfg=cfg,
+            target_day=args.day,
+            apply_aliases=not args.no_aliases,
+            min_articles=args.min_articles,
+            new_min_articles=args.new_min_articles,
+            min_outlets=args.min_outlets,
+            min_ratio=args.min_ratio,
+            min_abs_increase=args.min_abs_increase,
+            limit=args.limit,
+            iso_week_min_complete=args.iso_week_min_complete,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
     else:

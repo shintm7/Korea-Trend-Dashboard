@@ -1,7 +1,11 @@
 import ast
+import contextlib
 import datetime as dt
 import hashlib
 import inspect
+import io
+import json
+import shutil
 import sys
 import tempfile
 import unittest
@@ -50,6 +54,9 @@ class AnalyzeTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.data = self.tmp / "data"
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _make_22_complete_plus_incomplete(self):
         # 2026-11-01 .. 2026-11-26 (22 complete + 4 incomplete)
@@ -307,6 +314,123 @@ class AnalyzeTests(unittest.TestCase):
         self.assertIn("stories", notes["stories_vs_articles_sum"])
         self.assertIn("articles_sum", notes["stories_vs_articles_sum"])
         self.assertIn("초기 탐색용", notes["exploratory_defaults"])
+        self.assertIn("완전 수집일만 기준", notes["first_seen_complete_only"])
+
+    def test_declining_and_flat_keywords_excluded_from_surge_candidates(self):
+        base = dt.date(2026, 11, 1)
+        specs = []
+        for off in range(22):
+            d = (base + dt.timedelta(days=off)).isoformat()
+            if off < 21:
+                rows = [
+                    {"keyword": "하락키워드", "n": 1, "articles": 20, "outlets": 4},
+                    {"keyword": "보합키워드", "n": 1, "articles": 10, "outlets": 3},
+                    {"keyword": "증가키워드", "n": 1, "articles": 5, "outlets": 2},
+                ]
+            else:
+                # 22일차: 모두 min_articles=5, min_outlets=2 이상이지만 하락(10<20)·보합(10==10)은 제외되어야 함
+                rows = [
+                    {"keyword": "하락키워드", "n": 1, "articles": 10, "outlets": 4},
+                    {"keyword": "보합키워드", "n": 1, "articles": 10, "outlets": 3},
+                    {"keyword": "증가키워드", "n": 1, "articles": 6, "outlets": 2},
+                ]
+            specs.append((d, 0, "", 100, rows))
+        _build_synthetic_dataset(self.data, specs)
+
+        res = analyze.analyze_day(self.data, cfg=CFG, target_day="2026-11-22")
+        surge_kws = [c["keyword"] for c in res["surge_candidates"]]
+        self.assertEqual(surge_kws, ["증가키워드"])
+        self.assertEqual(res["surge_candidates"][0]["abs_increase"], 1.0)
+        self.assertEqual(res["surge_candidates"][0]["ratio"], 1.2)
+
+    def test_apply_aliases_false_sorts_top_keywords_descending(self):
+        # 의도적으로 articles 비정렬 순서로 기록
+        unsorted_rows = [
+            {"keyword": "적음", "n": 1, "articles": 2, "outlets": 2},
+            {"keyword": "많음", "n": 1, "articles": 15, "outlets": 5},
+            {"keyword": "중간", "n": 1, "articles": 7, "outlets": 3},
+        ]
+        _build_synthetic_dataset(
+            self.data,
+            [("2026-11-01", 0, "", 50, unsorted_rows)],
+            alias_map={"적음": "많음"},
+        )
+        res = analyze.analyze_day(self.data, cfg=CFG, target_day="2026-11-01", apply_aliases=False)
+        ds = res["daily_summary"]
+        self.assertEqual(ds["raw_keyword_count"], 3)
+        self.assertEqual(ds["keyword_count"], 3)
+        self.assertEqual([r["keyword"] for r in ds["top_keywords"]], ["많음", "중간", "적음"])
+
+    def test_cli_text_json_no_aliases_and_dynamic_baseline_denom(self):
+        # 커스텀 baseline_days_required=5 로 /21 하드코딩 제거 여부 및 CLI 텍스트/JSON/--no-aliases 확인
+        custom_cfg = dict(CFG)
+        custom_cfg["baseline_days_required"] = 5
+        cfg_path = self.tmp / "settings.yaml"
+        cfg_path.write_text(
+            "\n".join(f"{k}: {json.dumps(v)}" for k, v in custom_cfg.items()) + "\n",
+            encoding="utf-8",
+        )
+        base = dt.date(2026, 11, 1)
+        specs = []
+        for off in range(6):
+            d = (base + dt.timedelta(days=off)).isoformat()
+            if off < 5:
+                rows = [{"keyword": "기존", "n": 1, "articles": 2, "outlets": 2}]
+            else:
+                rows = [
+                    {"keyword": "기존", "n": 1, "articles": 10, "outlets": 4},
+                    {"keyword": "두쫀쿠", "n": 1, "articles": 3, "outlets": 2},
+                    {"keyword": "두바이 쫀득 쿠키", "n": 3, "articles": 3, "outlets": 3},
+                ]
+            specs.append((d, 0, "", 100, rows))
+        _build_synthetic_dataset(self.data, specs, alias_map={"두쫀쿠": "두바이 쫀득 쿠키"})
+
+        # 1) 텍스트 출력: +부호 및 active=../5 확인
+        buf_txt = io.StringIO()
+        with contextlib.redirect_stdout(buf_txt):
+            rc = analyze_cli.main(["--data-dir", str(self.data), "--config", str(cfg_path)])
+        self.assertEqual(rc, 0)
+        txt = buf_txt.getvalue()
+        self.assertIn("(+8.0)", txt)
+        self.assertIn("active=0/5", txt)
+        self.assertNotIn("/21", txt)
+
+        # 2) --json 출력
+        buf_json = io.StringIO()
+        with contextlib.redirect_stdout(buf_json):
+            rc_j = analyze_cli.main(["--data-dir", str(self.data), "--config", str(cfg_path), "--json"])
+        self.assertEqual(rc_j, 0)
+        payload = json.loads(buf_json.getvalue())
+        self.assertTrue(payload["ready"])
+        self.assertIn("두바이 쫀득 쿠키", [c["keyword"] for c in payload["emerging_candidates"]])
+
+        # 3) --no-aliases 출력: 두쫀쿠(3)와 두바이 쫀득 쿠키(3)가 합쳐지지 않아 min_articles=5 에서 제외
+        buf_na = io.StringIO()
+        with contextlib.redirect_stdout(buf_na):
+            rc_na = analyze_cli.main(["--data-dir", str(self.data), "--config", str(cfg_path), "--no-aliases", "--json"])
+        self.assertEqual(rc_na, 0)
+        payload_na = json.loads(buf_na.getvalue())
+        self.assertFalse(payload_na["params"]["apply_aliases"])
+        self.assertNotIn("두바이 쫀득 쿠키", [c["keyword"] for c in payload_na["emerging_candidates"]])
+
+    def test_invalid_date_and_empty_data(self):
+        _build_synthetic_dataset(self.data, [])
+        # 빈 데이터
+        res_empty = analyze.analyze_day(self.data, cfg=CFG)
+        self.assertIsNone(res_empty["target_day"])
+        self.assertFalse(res_empty["ready"])
+        self.assertEqual(res_empty["new_keywords"]["status"], "no_data")
+        self.assertIsNone(res_empty["daily_summary"])
+        self.assertEqual(res_empty["weekly_summary"], [])
+
+        # 잘못된 날짜 형식 -> ValueError & CLI SystemExit(2)
+        for bad in ("2026/11/30", "2026-13-45", "not-a-date", "20261130"):
+            with self.assertRaises(ValueError):
+                analyze.analyze_day(self.data, cfg=CFG, target_day=bad)
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as cm:
+                    analyze_cli.main(["--data-dir", str(self.data), "--day", bad])
+                self.assertEqual(cm.exception.code, 2)
 
     def test_module_isolation_and_real_data_readonly(self):
         # radar/analyze.py 는 display / pipeline 을 import 하지 않으며,
@@ -327,6 +451,24 @@ class AnalyzeTests(unittest.TestCase):
         self.assertFalse({"display", "radar.display", "pipeline", "radar.pipeline"} & analyze_imports)
         for mod in ("pipeline.py", "store.py", "quality.py", "display.py"):
             self.assertFalse({"analyze", "radar.analyze"} & imported_names(ROOT / "radar" / mod))
+
+        # 실제 data/ 디렉터리 대상 읽기 전용 실행 전후 SHA-256 불변 검증
+        real_data = ROOT / "data"
+        if (real_data / "days.csv").exists():
+            def tree_hash(d: Path) -> str:
+                h = hashlib.sha256()
+                for p in sorted(x for x in d.rglob("*") if x.is_file()):
+                    h.update(p.relative_to(d).as_posix().encode("utf-8"))
+                    h.update(b"\0")
+                    h.update(p.read_bytes())
+                    h.update(b"\0")
+                return h.hexdigest()
+
+            before = tree_hash(real_data)
+            res = analyze.analyze_day(real_data, cfg=CFG)
+            after = tree_hash(real_data)
+            self.assertEqual(before, after)
+            self.assertIsNotNone(res["target_day"])
 
 
 if __name__ == "__main__":
