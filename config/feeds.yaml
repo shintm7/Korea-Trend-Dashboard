@@ -969,3 +969,17 @@ feeds:
   url: https://rss.etnews.com/Section901.xml
   enabled: true
   note: "2026-10-31 probe 정상. 전체 피드라 정치 기사는 헤드라인 필터로 거른다"
+- id: inews24-it
+  pub: inews24
+  name: 아이뉴스24
+  section: tech|science
+  title: IT
+  url: https://www.inews24.com/rss/news_it.xml
+  enabled: true
+- id: boannews-all
+  pub: boannews
+  name: 보안뉴스
+  section: tech|science
+  title: 전체
+  url: https://www.boannews.com/rss/allArticle.xml
+  enabled: true
