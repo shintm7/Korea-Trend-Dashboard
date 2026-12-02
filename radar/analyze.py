@@ -6,6 +6,7 @@ display.py 의 화면 표시 보정과 pipeline.py 의 수집·확정 로직으�
 from __future__ import annotations
 
 import collections
+import copy
 import datetime as dt
 import statistics
 from pathlib import Path
@@ -282,6 +283,55 @@ def find_new_keywords(
     return {"status": "ok", "items": items[:limit]}
 
 
+def _emerging_sort_key(candidate: dict) -> tuple[int, int, str]:
+    return (-int(candidate["articles"]), -int(candidate["outlets"]), str(candidate["keyword"]))
+
+
+def group_emerging_candidates(candidates: list[dict]) -> list[dict]:
+    """신규 출현형 후보를 공백 기준 토큰 완전 포함 관계로 결정적 읽기 전용 그룹핑한다.
+
+    입력 리스트와 내부 dict 를 변경하지 않으며, 그룹 합산 통계나 추정 통계를 만들지 않는다.
+    """
+    if not candidates:
+        return []
+
+    ordered = sorted((copy.deepcopy(c) for c in candidates), key=_emerging_sort_key)
+    groups: list[tuple[frozenset[str], list[dict]]] = []
+
+    for cand in ordered:
+        tokens = frozenset(str(cand.get("keyword", "")).split())
+        if not tokens:
+            groups.append((frozenset(), [cand]))
+            continue
+
+        matched_members: list[dict] | None = None
+        for rep_tokens, members in groups:
+            if not rep_tokens:
+                continue
+            if tokens <= rep_tokens or rep_tokens <= tokens:
+                matched_members = members
+                break
+
+        if matched_members is not None:
+            matched_members.append(cand)
+        else:
+            groups.append((tokens, [cand]))
+
+    result: list[dict] = []
+    for _, members in groups:
+        members.sort(key=_emerging_sort_key)
+        rep = copy.deepcopy(members[0])
+        result.append(
+            {
+                "representative_keyword": rep["keyword"],
+                "representative": rep,
+                "member_count": len(members),
+                "members": members,
+            }
+        )
+    return result
+
+
 def find_surge_candidates(
     series: dict,
     target_day: str,
@@ -291,7 +341,7 @@ def find_surge_candidates(
     min_outlets: int = DEFAULT_MIN_OUTLETS,
     min_ratio: float | None = DEFAULT_MIN_RATIO,
     min_abs_increase: float | None = DEFAULT_MIN_ABS_INCREASE,
-    limit: int = DEFAULT_LIMIT,
+    limit: int | None = DEFAULT_LIMIT,
 ) -> dict:
     """21일 완전 수집일 기준선을 바탕으로 일반 급증 후보와 신규 출현형 후보를 분리 탐색한다."""
     _validate_day(target_day)
@@ -391,8 +441,8 @@ def find_surge_candidates(
         "ready": True,
         "target_incomplete": False,
         "baseline_days": baseline_days,
-        "surge_candidates": surge_candidates[:limit],
-        "emerging_candidates": emerging_candidates[:limit],
+        "surge_candidates": surge_candidates if limit is None else surge_candidates[:limit],
+        "emerging_candidates": emerging_candidates if limit is None else emerging_candidates[:limit],
     }
 
 
@@ -441,6 +491,7 @@ def analyze_day(
     limit: int = DEFAULT_LIMIT,
     iso_week_min_complete: int = DEFAULT_ISO_WEEK_MIN_COMPLETE,
     top_n: int = DEFAULT_TOP_N,
+    group_emerging: bool = False,
 ) -> dict:
     """일별·주별 집계, 신규 키워드, 급증 후보, 데이터 신뢰도를 읽기 전용으로 통합 반환한다."""
     cfg = cfg or load_settings()
@@ -451,7 +502,7 @@ def analyze_day(
         target_day = series["complete_days"][-1] if series["complete_days"] else series["latest_recorded_day"]
 
     if target_day is None:
-        return {
+        empty_res = {
             "target_day": None,
             "ready": False,
             "params": {
@@ -473,6 +524,9 @@ def analyze_day(
             "emerging_candidates": [],
             "weekly_summary": [],
         }
+        if group_emerging:
+            empty_res["emerging_groups"] = []
+        return empty_res
 
     surge_res = find_surge_candidates(
         series,
@@ -482,7 +536,7 @@ def analyze_day(
         min_outlets=min_outlets,
         min_ratio=min_ratio,
         min_abs_increase=min_abs_increase,
-        limit=limit,
+        limit=None if group_emerging else limit,
     )
     daily_summary = build_daily_summary(series, target_day, top_n=top_n)
     new_keywords = find_new_keywords(
@@ -499,7 +553,7 @@ def analyze_day(
     )
     reliability = build_reliability_summary(series, target_day, surge_res["baseline_days"])
 
-    return {
+    res = {
         "target_day": target_day,
         "ready": surge_res["ready"],
         "params": {
@@ -517,7 +571,10 @@ def analyze_day(
         "reliability": reliability,
         "daily_summary": daily_summary,
         "new_keywords": new_keywords,
-        "surge_candidates": surge_res["surge_candidates"],
-        "emerging_candidates": surge_res["emerging_candidates"],
+        "surge_candidates": surge_res["surge_candidates"][:limit],
+        "emerging_candidates": surge_res["emerging_candidates"][:limit],
         "weekly_summary": weekly_summary,
     }
+    if group_emerging:
+        res["emerging_groups"] = group_emerging_candidates(surge_res["emerging_candidates"])[:limit]
+    return res

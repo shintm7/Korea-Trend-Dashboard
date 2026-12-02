@@ -50,6 +50,11 @@ def build_parser() -> argparse.ArgumentParser:
                     help=f"항목별 최대 출력 수 (기본값: {analyze.DEFAULT_LIMIT})")
     ap.add_argument("--iso-week-min-complete", type=int, default=analyze.DEFAULT_ISO_WEEK_MIN_COMPLETE,
                     help=f"종료된 ISO 주의 normal 판정 최소 완전 수집일 수 (기본값: {analyze.DEFAULT_ISO_WEEK_MIN_COMPLETE})")
+    ap.add_argument(
+        "--group-emerging",
+        action="store_true",
+        help="신규 출현형 후보에 공백 기준 토큰 포함 그룹 표시 추가 (읽기 전용, 원본 통계 미합산)",
+    )
     ap.add_argument("--json", action="store_true", help="JSON 형식으로 출력")
     return ap
 
@@ -106,6 +111,21 @@ def format_text(res: dict) -> str:
             f"recent_3d=[{_fmt_recent(c['recent_3d'])}]"
         )
 
+    if "emerging_groups" in res:
+        groups = res["emerging_groups"]
+        lines.append(f"\n[신규 출현형 후보 그룹 (토큰 포함, 통계 미합산)] count={len(groups)}")
+        for g in groups[:15]:
+            rep = g["representative"]
+            lines.append(
+                f"  - {g['representative_keyword']} | articles={rep['articles']} outlets={rep['outlets']} "
+                f"members={g['member_count']}"
+            )
+            if g["member_count"] > 1:
+                for m in g["members"]:
+                    lines.append(
+                        f"      * {m['keyword']} | articles={m['articles']} outlets={m['outlets']}"
+                    )
+
     lines.append(f"\n[주간 집계 요약] weeks={len(res['weekly_summary'])}")
     for w in res["weekly_summary"][-5:]:
         lines.append(
@@ -143,6 +163,7 @@ def main(argv: list[str] | None = None) -> int:
             min_abs_increase=args.min_abs_increase,
             limit=args.limit,
             iso_week_min_complete=args.iso_week_min_complete,
+            group_emerging=args.group_emerging,
         )
     except ValueError as exc:
         parser.error(str(exc))
