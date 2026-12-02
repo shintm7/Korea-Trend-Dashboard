@@ -6,6 +6,7 @@
 """
 import argparse
 import datetime as dt
+import importlib.metadata
 import json
 import sys
 import time
@@ -20,6 +21,13 @@ from radar.pipeline import finalize_days, prune_finalized_days, run_once  # noqa
 from radar.quality import baseline_status, read_days  # noqa: E402
 from radar.state import load_state, save_state  # noqa: E402
 from radar.util import load_settings, read_wordlist  # noqa: E402
+
+
+def _pkg_version(name: str) -> str:
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return "unknown"
 
 
 def main() -> int:
@@ -53,6 +61,7 @@ def main() -> int:
             print("[pruned] 정리할 확정 날짜 없음")
         return 0
 
+    print(f"[env] kiwipiepy={_pkg_version('kiwipiepy')} kiwipiepy_model={_pkg_version('kiwipiepy_model')}")
     cfg = load_settings(args.config)
     now = dt.datetime.fromisoformat(args.now).timestamp() if args.now else time.time()
 
